@@ -8,12 +8,27 @@ import {
   saveSettings,
   type AppSettings,
 } from './lib/settings';
-import { decodeSnapshotFromHash } from './lib/storage';
-import { isSupabaseConfigured, loadSandboxFromSupabase } from './lib/supabase';
+import { ChaosScorer, ENERGY_PER_MT, type RunSummary, type ScoreMode } from './lib/scoring';
+import {
+  bestFor,
+  getPlayerName,
+  renameEntry,
+  saveEntry,
+  setPlayerName,
+  type SaveResult,
+} from './lib/scoreStore';
+import { renderShareCard, shareOrDownloadCard } from './lib/shareCard';
+import { decodeSnapshotFromHash, encodeSnapshotToHash } from './lib/storage';
+import {
+  MAX_GLOBAL_SCORE,
+  isSupabaseConfigured,
+  loadSandboxFromSupabase,
+  submitGlobalScore,
+} from './lib/supabase';
 import { applyThemeCssVars, THEMES } from './lib/themes';
 import { CanvasManager } from './render/canvas';
 import { renderFrame, type SlingshotPreview } from './render/renderer';
-import { predictTrajectory, radiusFromMass } from './sim/nbody';
+import { BASE_G, predictTrajectory, radiusFromMass } from './sim/nbody';
 import {
   BODY_CATALOG,
   analyzeOrbitStability,
@@ -28,6 +43,7 @@ import {
   triggerSupernova,
 } from './sim/orbitLab';
 import { dragPendulumBob, hitTestPendulumBob, stepPendulum } from './sim/pendulum';
+import { createDailyUniverse, DAILY_ARENA, dailyKey } from './sim/daily';
 import {
   createRandomUniverse,
   getPresetById,
@@ -36,6 +52,7 @@ import {
 } from './sim/presets';
 import type {
   Body,
+  ChallengeInfo,
   GravityZone,
   PendulumState,
   SandboxSnapshot,
@@ -48,6 +65,8 @@ import { ControlsView, type GlobalUiState } from './ui/controls';
 import { HudView, type InspectorData } from './ui/hud';
 import type { OrbitTool } from './ui/orbitPanel';
 import { SettingsHelpModal } from './ui/settingsModal';
+import { ScoreHud } from './ui/scoreHud';
+import { ScoreModal } from './ui/scoreModal';
 import { ShareModal } from './ui/shareModal';
 
 const SLINGSHOT_VELOCITY_SCALE = 1.65;
@@ -97,6 +116,26 @@ const rewindBuffer: Body[][] = [];
 const undoStack: SandboxSnapshot[] = [];
 const redoStack: SandboxSnapshot[] = [];
 
+// ---------------------------------------------------------------------------
+// Chaos Score state
+// ---------------------------------------------------------------------------
+const scorer = new ChaosScorer(settings.scoreMode);
+const appRoot = document.getElementById('app') as HTMLElement;
+let dailyActive = false;
+let runStartSnapshot: SandboxSnapshot | null = null;
+let activeChallenge: ChallengeInfo | null = null;
+let challengeSnapshot: SandboxSnapshot | null = null;
+let finishHandled = false;
+let finishShot: HTMLCanvasElement | null = null;
+let lastSummary: RunSummary | null = null;
+let lastSave: SaveResult | null = null;
+let lastPresetName = '';
+let lastDailyKey = dailyKey();
+let globalSubmitted = false;
+let lastMultSeen = 1;
+let currentBest: number | null = null;
+let lastStability: 'Stable' | 'Chaotic' | 'Falling Apart' = 'Stable';
+
 let activePointerId: number | null = null;
 let slingshotStart: Vec2 | null = null;
 let slingshotCurrent: Vec2 | null = null;
@@ -119,6 +158,9 @@ function cloneBodiesLight(list: Body[]): Body[] {
 }
 
 function applyPreset(presetId: string): void {
+  dailyActive = false;
+  activeChallenge = null;
+  challengeSnapshot = null;
   const preset = getPresetById(presetId);
   orbitConfig.presetId = preset.id;
   orbitConfig.mode = preset.mode;
@@ -135,6 +177,321 @@ function applyPreset(presetId: string): void {
     pendulum = preset.createPendulum();
   }
   progress.log(`Loaded preset: ${preset.name}`);
+  startRun();
+}
+
+// ---------------------------------------------------------------------------
+// Chaos Score run management
+// ---------------------------------------------------------------------------
+
+function currentScoreMode(): ScoreMode {
+  return dailyActive ? 'daily' : settings.scoreMode;
+}
+
+function currentBoundary(): AppSettings['boundaryMode'] {
+  return dailyActive ? 'bounce' : settings.boundaryMode;
+}
+
+function currentHalfExtents(): { halfW: number; halfH: number } {
+  return dailyActive ? DAILY_ARENA : canvasMgr.getWorldHalfExtents();
+}
+
+function currentPresetInfo(): { id: string; name: string } {
+  if (dailyActive) return { id: 'daily', name: `Daily ${dailyKey()}` };
+  const preset = getPresetById(orbitConfig.presetId);
+  return { id: preset.id, name: preset.name };
+}
+
+function refreshBest(): void {
+  const info = currentPresetInfo();
+  currentBest = bestFor(scorer.mode, info.id, dailyKey());
+}
+
+/** Bank an in-progress endless run so resetting does not lose a good score. */
+function bankEndlessRun(): void {
+  if (scorer.mode !== 'endless' || scorer.state !== 'running' || scorer.assisted) return;
+  const summary = scorer.summary();
+  if (summary.total <= 0) return;
+  const info = currentPresetInfo();
+  saveEntry({
+    score: summary.total,
+    mode: 'endless',
+    presetId: info.id,
+    presetName: info.name,
+    rank: summary.rank,
+    date: new Date().toISOString(),
+    name: getPlayerName() || 'Anonymous',
+    biggestImpact: summary.biggestImpact,
+    collisions: summary.collisions,
+    breakdown: {
+      destruction: summary.destruction,
+      energy: summary.energy,
+      chaos: summary.chaos,
+      survival: summary.survival,
+    },
+  });
+  progress.log(`Endless run banked: ${summary.total.toLocaleString('en-GB')} points`);
+}
+
+function startRun(): void {
+  bankEndlessRun();
+  scorer.reset(currentScoreMode());
+  finishHandled = false;
+  finishShot = null;
+  lastSummary = null;
+  lastSave = null;
+  globalSubmitted = false;
+  lastMultSeen = 1;
+  scoreHud.resetDisplay();
+  runStartSnapshot = buildSnapshot();
+  refreshBest();
+}
+
+/** Called on the first real player action. Arms a ready round. */
+function armScoring(): void {
+  if (orbitConfig.mode === 'nbody') scorer.start();
+}
+
+function markNear(x: number, y: number, r: number): void {
+  for (const b of bodies) {
+    if (Math.hypot(b.x - x, b.y - y) <= r + b.radius) b.player = true;
+  }
+}
+
+function markAllPlayer(): void {
+  for (const b of bodies) b.player = true;
+}
+
+function markNewPlayer(before: Set<number>): void {
+  for (const b of bodies) if (!before.has(b.id)) b.player = true;
+}
+
+/** Undo, redo and rewind make a run assisted. Rounds block them entirely. */
+function allowAssist(what: string): boolean {
+  if (scorer.state !== 'running') return true;
+  if (scorer.mode === 'endless') {
+    scorer.assisted = true;
+    return true;
+  }
+  progress.log(`${what} is disabled during a scored run. Press Restart to try again.`, 'warn');
+  return false;
+}
+
+function resetCurrent(): void {
+  if (dailyActive) startDaily();
+  else if (activeChallenge && challengeSnapshot) {
+    const challenge = activeChallenge;
+    const snap = challengeSnapshot;
+    loadSnapshot(snap);
+    activeChallenge = challenge;
+    challengeSnapshot = snap;
+    startRun();
+  } else applyPreset(orbitConfig.presetId);
+}
+
+function startDaily(): void {
+  dailyActive = true;
+  activeChallenge = null;
+  challengeSnapshot = null;
+  const key = dailyKey();
+  lastDailyKey = key;
+  orbitConfig = {
+    ...orbitConfig,
+    mode: 'nbody',
+    gravity: 1,
+    chaosLevel: 0,
+    timeScale: 1,
+  };
+  timelapse = false;
+  orbitPaused = false;
+  rewinding = false;
+  zones = [];
+  orbitParticles = [];
+  selectedBodyId = null;
+  rewindBuffer.length = 0;
+  bodies = createDailyUniverse(key);
+  const vp = canvasMgr.viewport;
+  canvasMgr.resetCamera();
+  // On wide screens keep the arena clear of the control panel on the right.
+  const panelPx = vp.width >= 1024 ? 300 : 0;
+  canvasMgr.camera.zoom = Math.min(
+    ((vp.width - panelPx) / (2 * DAILY_ARENA.halfW * 1.08)) / vp.scale,
+    (vp.height / (2 * DAILY_ARENA.halfH * 1.08)) / vp.scale
+  );
+  canvasMgr.camera.panX = -(panelPx / 2) / canvasMgr.getEffectiveScale();
+  startRun();
+  progress.log(`Daily challenge ${key} loaded. Same universe for everyone today.`, 'epic');
+  syncUi();
+}
+
+function setScoreMode(mode: ScoreMode): void {
+  sound.play('click');
+  if (mode === 'daily') {
+    if (!dailyActive) startDaily();
+    return;
+  }
+  const wasDaily = dailyActive;
+  settings = { ...settings, scoreMode: mode };
+  saveSettings(settings);
+  if (wasDaily) {
+    applyPreset(orbitConfig.presetId);
+  } else {
+    startRun();
+  }
+  syncUi();
+}
+
+function primaryScoreAction(): void {
+  if (orbitConfig.mode !== 'nbody') return;
+  sound.unlock();
+  if (scorer.state === 'ready') {
+    scorer.start();
+    progress.log('Run started. Make some chaos.');
+  } else if (scorer.state === 'running') {
+    if (scorer.mode === 'endless') scorer.finish();
+    else {
+      resetCurrent();
+      syncUi();
+    }
+  } else {
+    resetCurrent();
+    syncUi();
+  }
+}
+
+function endRunNow(): void {
+  if (scorer.state === 'running' && orbitConfig.mode === 'nbody') scorer.finish();
+}
+
+function runName(): string {
+  return getPlayerName() || 'Anonymous';
+}
+
+function handleFinish(): void {
+  finishHandled = true;
+  const summary = scorer.summary();
+  lastSummary = summary;
+  const info = currentPresetInfo();
+  lastPresetName = info.name;
+  lastDailyKey = dailyKey();
+
+  // Keep a darkened still of the final moment for the share card.
+  try {
+    const shot = document.createElement('canvas');
+    shot.width = canvasEl.width;
+    shot.height = canvasEl.height;
+    shot.getContext('2d')?.drawImage(canvasEl, 0, 0);
+    finishShot = shot;
+  } catch {
+    finishShot = null;
+  }
+
+  lastSave = null;
+  const ranked = !scorer.assisted && summary.total > 0;
+  if (ranked) {
+    lastSave = saveEntry({
+      score: summary.total,
+      mode: summary.mode,
+      presetId: info.id,
+      presetName: info.name,
+      rank: summary.rank,
+      date: new Date().toISOString(),
+      dailyKey: summary.mode === 'daily' ? lastDailyKey : undefined,
+      name: runName(),
+      biggestImpact: summary.biggestImpact,
+      collisions: summary.collisions,
+      breakdown: {
+        destruction: summary.destruction,
+        energy: summary.energy,
+        chaos: summary.chaos,
+        survival: summary.survival,
+      },
+    });
+    refreshBest();
+  }
+
+  sound.play('fanfare');
+  progress.log(`Run complete: ${summary.total.toLocaleString('en-GB')} points, ${summary.rank} rank`, 'epic');
+  if (ranked) {
+    if (summary.total >= 1000) progress.unlock('first-score');
+    if (summary.peakMultiplier >= 6) progress.unlock('combo-max');
+    if (summary.biggestImpact >= 10 * ENERGY_PER_MT) progress.unlock('big-bang');
+    if (summary.bestChain >= 10) progress.unlock('chain-10');
+    if (summary.rank === 'Gold' || summary.rank === 'Cosmic') progress.unlock('rank-gold');
+    if (summary.rank === 'Cosmic') progress.unlock('rank-cosmic');
+    if (summary.mode === 'daily') progress.unlock('daily-done');
+  }
+  showSummaryModal();
+}
+
+function showSummaryModal(): void {
+  if (!lastSummary) return;
+  const canSubmitGlobal =
+    isSupabaseConfigured &&
+    !scorer.assisted &&
+    lastSummary.mode !== 'endless' &&
+    lastSummary.total > 0 &&
+    lastSummary.total <= MAX_GLOBAL_SCORE &&
+    !globalSubmitted;
+  scoreModal.showSummary({
+    summary: lastSummary,
+    presetName: lastPresetName,
+    dailyKey: lastDailyKey,
+    save: lastSave,
+    assisted: scorer.assisted,
+    challenge: activeChallenge,
+    name: getPlayerName(),
+    canSubmitGlobal,
+  });
+}
+
+function buildChallengeUrl(name: string): string | null {
+  if (!lastSummary || !runStartSnapshot) return null;
+  const challenge: ChallengeInfo = {
+    score: lastSummary.total,
+    rank: lastSummary.rank,
+    mode: lastSummary.mode,
+    presetName: lastPresetName,
+    date: new Date().toISOString(),
+    by: name.trim() ? name.trim().slice(0, 20) : undefined,
+  };
+  const snap: SandboxSnapshot = { ...runStartSnapshot, challenge };
+  return `${window.location.origin}${window.location.pathname}${encodeSnapshotToHash(snap)}`;
+}
+
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } catch {
+      ok = false;
+    }
+    ta.remove();
+    return ok;
+  }
+}
+
+function beginChallenge(c: ChallengeInfo, snap: SandboxSnapshot): void {
+  dailyActive = false;
+  const mode: 'round' | 'endless' = c.mode === 'endless' ? 'endless' : 'round';
+  settings = { ...settings, scoreMode: mode };
+  const clean: SandboxSnapshot = { ...snap };
+  delete clean.challenge;
+  startRun();
+  activeChallenge = c;
+  challengeSnapshot = clean;
+  const by = c.by ? `${c.by}'s` : 'a friend\'s';
+  progress.log(`Challenge accepted: beat ${by} ${c.score.toLocaleString('en-GB')} (${c.rank})`, 'epic');
 }
 
 function buildSnapshot(): SandboxSnapshot {
@@ -214,6 +571,7 @@ function triggerEasterEgg(reason: string): void {
         bodyType: 'comet',
         color: c,
         name: `Prism Comet ${idx + 1}`,
+        player: true,
       })
     );
   });
@@ -226,8 +584,10 @@ function handleOrbitDisaster(
 ): void {
   sound.unlock();
   pushUndoSnapshot();
+  armScoring();
   const caps = getQualityCaps(settings.quality);
-  const { halfW, halfH } = canvasMgr.getWorldHalfExtents();
+  const { halfW, halfH } = currentHalfExtents();
+  const idsBefore = new Set(bodies.map((b) => b.id));
 
   let actual = kind;
   if (kind === 'chaos') {
@@ -240,6 +600,10 @@ function handleOrbitDisaster(
   if (actual === 'supernova') {
     const res = triggerSupernova(bodies, orbitParticles, caps.maxBodies, caps.maxParticles);
     bodies = res.bodies;
+    markAllPlayer();
+    if (res.wasStar) {
+      scorer.addDisaster('Supernova', 1200, res.x ?? 0, res.y ?? 0, { supernova: true, starKilled: true });
+    }
     shakeIntensity = Math.max(shakeIntensity, res.shake);
     progress.log(res.message, 'epic');
     progress.unlock('supernova');
@@ -254,20 +618,30 @@ function handleOrbitDisaster(
         bodyType: 'black_hole',
       })
     );
+    markNewPlayer(idsBefore);
+    const hole = bodies[bodies.length - 1];
+    if (hole) scorer.addDisaster('Black hole', 300, hole.x, hole.y);
     progress.log('A rogue Black Hole tore open in space!', 'warn');
     shakeIntensity = Math.max(shakeIntensity, 9);
     sound.play('blackhole');
   } else if (actual === 'roguestar') {
     const msg = triggerRogueStar(bodies, halfW, halfH);
+    markNewPlayer(idsBefore);
+    const rogue = bodies.find((b) => !idsBefore.has(b.id));
+    if (rogue) scorer.addDisaster('Rogue star', 250, rogue.x, rogue.y);
     progress.log(msg, 'warn');
     shakeIntensity = Math.max(shakeIntensity, 7);
     sound.play('launch');
   } else if (actual === 'asteroid') {
     const msg = triggerPlanetKiller(bodies, halfW, halfH);
+    markNewPlayer(idsBefore);
     progress.log(msg, 'warn');
     sound.play('launch');
   } else if (actual === 'flare') {
     const msg = triggerSolarFlare(bodies, orbitParticles, caps.maxParticles);
+    markAllPlayer();
+    const heaviest = bodies.reduce<Body | null>((best, b) => (!best || b.mass > best.mass ? b : best), null);
+    if (heaviest) scorer.addDisaster('Solar flare', 150, heaviest.x, heaviest.y);
     progress.log(msg, 'epic');
     shakeIntensity = Math.max(shakeIntensity, 8);
     sound.play('explode');
@@ -284,6 +658,10 @@ const hud = new HudView(hudRoot, {
     if (idx === -1) return;
     const b = bodies[idx];
     sound.play('click');
+    if (action !== 'follow') {
+      b.player = true;
+      armScoring();
+    }
     if (action === 'freeze') {
       b.frozen = !b.frozen;
       if (b.frozen) {
@@ -325,8 +703,79 @@ const settingsModal = new SettingsHelpModal(modalRoot, settings, (partial) => {
 
 const shareModal = new ShareModal(modalRoot, {
   getSnapshot: buildSnapshot,
-  onLoadSnapshot: loadSnapshot,
+  onLoadSnapshot: (snap) => {
+    loadSnapshot(snap);
+    dailyActive = false;
+    activeChallenge = null;
+    challengeSnapshot = null;
+    startRun();
+  },
   onEasterEgg: triggerEasterEgg,
+});
+
+const scoreHud = new ScoreHud(appRoot, {
+  onModeChange: setScoreMode,
+  onPrimary: primaryScoreAction,
+  onLeaderboard: () => scoreModal.showLeaderboard(scorer.mode, dailyKey()),
+  onHelp: () => scoreModal.showHelp(),
+});
+
+const scoreModal = new ScoreModal(appRoot, {
+  onPlayAgain: () => {
+    resetCurrent();
+    syncUi();
+  },
+  onNameChange: (name) => {
+    setPlayerName(name);
+    if (lastSave) renameEntry(lastSave.entry.id, name);
+  },
+  onShareImage: async (name) => {
+    if (!lastSummary) return 'Nothing to share yet';
+    const card = renderShareCard({
+      summary: lastSummary,
+      presetName: lastPresetName,
+      dateLabel: new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }),
+      playerName: name.trim() || undefined,
+      url: window.location.host || 'orbit-chaos-lab',
+      backdrop: finishShot,
+    });
+    const text = `I scored ${lastSummary.total.toLocaleString('en-GB')} (${lastSummary.rank}) in Orbit & Chaos Lab. Can you beat it?`;
+    const result = await shareOrDownloadCard(card, text);
+    return result === 'shared' ? 'Shared' : result === 'downloaded' ? 'Score image saved' : 'Could not create image';
+  },
+  onChallengeLink: async (name) => {
+    const url = buildChallengeUrl(name);
+    if (!url) return 'Nothing to share yet';
+    const nav = navigator as Navigator & { share?: (d: ShareData) => Promise<void> };
+    if (nav.share && /Mobi|Android/i.test(navigator.userAgent)) {
+      try {
+        await nav.share({ title: 'Beat my Chaos Score', text: `Beat my ${lastSummary?.total.toLocaleString('en-GB')} in Orbit & Chaos Lab`, url });
+        return 'Challenge shared';
+      } catch {
+        // fall through to copy
+      }
+    }
+    return (await copyText(url)) ? 'Challenge link copied' : 'Could not copy the link';
+  },
+  onSubmitGlobal: async (name) => {
+    if (!lastSummary || globalSubmitted) return 'Already submitted';
+    if (lastSummary.mode === 'endless') return 'Endless runs are local only';
+    setPlayerName(name);
+    const res = await submitGlobalScore({
+      name: name.trim() || 'Anonymous',
+      score: lastSummary.total,
+      mode: lastSummary.mode,
+      presetId: currentPresetInfo().id,
+      dailyKey: lastSummary.mode === 'daily' ? lastDailyKey : undefined,
+      rank: lastSummary.rank,
+      biggestImpact: lastSummary.biggestImpact,
+    });
+    if (res.ok) {
+      globalSubmitted = true;
+      return 'Submitted to the global leaderboard';
+    }
+    return `Could not submit: ${res.error}`;
+  },
 });
 
 function getGlobalUiState(): GlobalUiState {
@@ -351,6 +800,7 @@ const controls = new ControlsView(
   getGlobalUiState(),
   {
     onUndo: () => {
+      if (!allowAssist('Undo')) return;
       const prev = undoStack.pop();
       if (!prev) return;
       redoStack.push(buildSnapshot());
@@ -358,6 +808,7 @@ const controls = new ControlsView(
       sound.play('click');
     },
     onRedo: () => {
+      if (!allowAssist('Redo')) return;
       const next = redoStack.pop();
       if (!next) return;
       undoStack.push(buildSnapshot());
@@ -402,6 +853,15 @@ const controls = new ControlsView(
   },
   {
     onConfigChange: (partial) => {
+      if (dailyActive && ('gravity' in partial || 'chaosLevel' in partial || 'timeScale' in partial)) {
+        const { gravity: _g, chaosLevel: _c, timeScale: _t, ...rest } = partial;
+        void _g;
+        void _c;
+        void _t;
+        partial = rest;
+        progress.log('Gravity, chaos and speed are fixed in the daily challenge.', 'warn');
+        syncUi();
+      }
       orbitConfig = { ...orbitConfig, ...partial };
       if (partial.spawnType !== undefined || partial.is3D !== undefined || partial.showGrid !== undefined) {
         syncUi();
@@ -428,13 +888,14 @@ const controls = new ControlsView(
       syncUi();
     },
     onToggleRewind: () => {
+      if (!rewinding && !allowAssist('Rewind')) return;
       rewinding = !rewinding;
       if (rewinding) orbitPaused = false;
       syncUi();
     },
     onReset: () => {
       pushUndoSnapshot();
-      applyPreset(orbitConfig.presetId);
+      resetCurrent();
       syncUi();
     },
     onClearTrails: () => {
@@ -450,9 +911,13 @@ const controls = new ControlsView(
     onRandomize: () => {
       pushUndoSnapshot();
       orbitConfig.mode = 'nbody';
+      dailyActive = false;
+      activeChallenge = null;
+      challengeSnapshot = null;
       bodies = createRandomUniverse();
       zones = [];
       orbitParticles = [];
+      startRun();
       progress.log('Generated a randomized universe!');
       sound.play('launch');
       syncUi();
@@ -462,7 +927,9 @@ const controls = new ControlsView(
       orbitConfig.mode = 'nbody';
       const offset = (Math.random() - 0.5) * 140;
       const added = kind === 'binary' ? spawnBinarySystem(offset, offset * 0.5) : spawnTrinarySystem(offset, offset * 0.5);
+      for (const b of added) b.player = true;
       bodies.push(...added);
+      armScoring();
       sound.play('launch');
       progress.log(`Spawned ${kind} star system!`);
       syncUi();
@@ -508,22 +975,32 @@ canvasEl.addEventListener('pointerdown', (e: PointerEvent) => {
     if (hit) {
       grabbedOrbitBodyId = hit.id;
       selectedBodyId = hit.id;
+      hit.player = true;
+      armScoring();
     } else {
       selectedBodyId = null;
     }
   } else if (orbitTool === 'pulse') {
     zones.push(createGravityZone(world.x, world.y, false, 240, 120000, 0.35));
+    markNear(world.x, world.y, 360);
+    armScoring();
     spawnParticles(orbitParticles, world.x, world.y, 20, '#38bdf8', 150, 400);
     sound.play('blackhole');
   } else if (orbitTool === 'repulsor') {
     zones.push(createGravityZone(world.x, world.y, true, 240, 130000, 0.35));
+    markNear(world.x, world.y, 360);
+    armScoring();
     spawnParticles(orbitParticles, world.x, world.y, 20, '#fb7185', 220, 400);
     sound.play('explode');
   } else if (orbitTool === 'well') {
     zones.push(createGravityZone(world.x, world.y, false, 165, 42000));
+    markNear(world.x, world.y, 250);
+    armScoring();
     sound.play('click');
   } else if (orbitTool === 'reverse_well') {
     zones.push(createGravityZone(world.x, world.y, true, 165, 45000));
+    markNear(world.x, world.y, 250);
+    armScoring();
     sound.play('click');
   } else {
     slingshotStart = world;
@@ -548,6 +1025,7 @@ canvasEl.addEventListener('pointermove', (e: PointerEvent) => {
   } else if (orbitTool === 'grab' && grabbedOrbitBodyId !== null) {
     const b = bodies.find((x) => x.id === grabbedOrbitBodyId);
     if (b) {
+      b.player = true;
       b.vx = (world.x - b.x) * 8;
       b.vy = (world.y - b.y) * 8;
       b.x = world.x;
@@ -584,8 +1062,10 @@ function finishPointer(e: PointerEvent, cancelled: boolean): void {
           vy,
           mass: orbitConfig.launchMass,
           bodyType: orbitConfig.spawnType,
+          player: true,
         })
       );
+      armScoring();
       sound.play('launch');
       progress.unlock('first-launch');
       syncUi();
@@ -618,6 +1098,7 @@ let konamiPos = 0;
 window.addEventListener('keydown', (e: KeyboardEvent) => {
   const tag = (e.target as HTMLElement | null)?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if (scoreModal.isOpen()) return;
 
   if (e.key === KONAMI[konamiPos] || e.key.toLowerCase() === KONAMI[konamiPos]) {
     konamiPos++;
@@ -633,8 +1114,14 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
     e.preventDefault();
     orbitPaused = !orbitPaused;
     syncUi();
+  } else if (e.key === 'Enter' && tag !== 'BUTTON') {
+    primaryScoreAction();
+  } else if (e.key === 'e' || e.key === 'E') {
+    endRunNow();
+  } else if (e.key === 'l' || e.key === 'L') {
+    scoreModal.showLeaderboard(scorer.mode, dailyKey());
   } else if (e.key === 'r' || e.key === 'R') {
-    applyPreset(orbitConfig.presetId);
+    resetCurrent();
     syncUi();
   } else if (e.key === 'c' || e.key === 'C') {
     handleOrbitDisaster('chaos');
@@ -644,13 +1131,13 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
   } else if (e.key === 'h' || e.key === 'H' || e.key === '?') {
     settingsModal.show('help', settings);
   } else if ((e.metaKey || e.ctrlKey || e.key === 'z' || e.key === 'Z') && e.key.toLowerCase() === 'z') {
-    const prev = undoStack.pop();
+    const prev = allowAssist('Undo') ? undoStack.pop() : undefined;
     if (prev) {
       redoStack.push(buildSnapshot());
       loadSnapshot(prev);
     }
   } else if (e.key === 'y' || e.key === 'Y') {
-    const next = redoStack.pop();
+    const next = allowAssist('Redo') ? redoStack.pop() : undefined;
     if (next) {
       undoStack.push(buildSnapshot());
       loadSnapshot(next);
@@ -669,6 +1156,7 @@ async function hydrateInitialState(): Promise<void> {
     const record = await loadSandboxFromSupabase(sharedId);
     if (record?.snapshot) {
       loadSnapshot(record.snapshot);
+      startRun();
       return;
     }
   }
@@ -677,6 +1165,8 @@ async function hydrateInitialState(): Promise<void> {
     const decoded = decodeSnapshotFromHash(window.location.hash);
     if (decoded) {
       loadSnapshot(decoded);
+      if (decoded.challenge) beginChallenge(decoded.challenge, decoded);
+      else startRun();
     }
   }
 
@@ -705,7 +1195,18 @@ function tick(now: number): void {
   const shakeX = (Math.random() - 0.5) * shakeIntensity * 2;
   const shakeY = (Math.random() - 0.5) * shakeIntensity * 2;
 
-  const { halfW, halfH } = canvasMgr.getWorldHalfExtents();
+  const { halfW, halfH } = currentHalfExtents();
+
+  const pauseReason = orbitPaused
+    ? 'paused'
+    : rewinding
+      ? 'rewinding'
+      : timelapse
+        ? 'time-lapse'
+        : orbitConfig.timeScale > 2.01
+          ? 'speed above 2x'
+          : '';
+  const scoringLive = orbitConfig.mode === 'nbody' && scorer.state === 'running' && pauseReason === '' && !draggingBob;
 
   if (rewinding && orbitConfig.mode === 'nbody') {
     const prev = rewindBuffer.pop();
@@ -732,7 +1233,7 @@ function tick(now: number): void {
         gravity: orbitConfig.gravity,
         trailLength: orbitConfig.trailLength,
         chaosLevel: orbitConfig.chaosLevel,
-        boundaryMode: settings.boundaryMode,
+        boundaryMode: currentBoundary(),
         halfW,
         halfH,
         maxBodies: caps.maxBodies,
@@ -741,9 +1242,14 @@ function tick(now: number): void {
       });
       bodies = res.bodies;
       shakeIntensity = Math.max(shakeIntensity, res.shake);
-      recentOrbitEvents = Math.max(0, recentOrbitEvents * 0.96 + res.events.length);
+      recentOrbitEvents = Math.max(
+        0,
+        recentOrbitEvents * 0.96 + res.events.filter((ev) => ev.kind !== 'bounce').length
+      );
 
       for (const ev of res.events) {
+        if (scoringLive) scorer.addCollision(ev);
+        if (ev.kind === 'bounce') continue;
         progress.log(ev.text, ev.kind === 'blackhole' ? 'warn' : 'info');
         if (ev.kind === 'merge') {
           sound.play('merge');
@@ -761,6 +1267,35 @@ function tick(now: number): void {
       pendulum = stepPendulum(pendulum, simDt, orbitConfig.gravity, orbitConfig.trailLength);
     }
   }
+
+  if (scoringLive) {
+    scorer.tick(rawDt, {
+      bodies,
+      stability: lastStability,
+      gravityG: BASE_G * orbitConfig.gravity,
+    });
+  }
+  if (orbitConfig.mode === 'nbody') {
+    const popups = scorer.drainPopups();
+    if (popups.length > 0) scoreHud.showPopups(popups, (x, y) => canvasMgr.worldToScreen(x, y));
+    const mult = scorer.multiplier;
+    if (scorer.state === 'running' && mult > lastMultSeen) sound.play('combo');
+    lastMultSeen = scorer.state === 'running' ? mult : 1;
+    if (scorer.state === 'finished' && !finishHandled) handleFinish();
+  }
+  scoreHud.update({
+    mode: scorer.mode,
+    state: scorer.state,
+    snapshot: scorer.snapshot(),
+    paused: pauseReason !== '',
+    pauseReason,
+    assisted: scorer.assisted,
+    best: currentBest,
+    challengeText: activeChallenge
+      ? `Beat ${activeChallenge.by ? activeChallenge.by + ': ' : ''}${activeChallenge.score.toLocaleString('en-GB')}`
+      : null,
+    visible: orbitConfig.mode === 'nbody',
+  });
 
   if (canvasMgr.camera.followBodyId !== null) {
     const target = bodies.find((b) => b.id === canvasMgr.camera.followBodyId);
@@ -812,7 +1347,7 @@ function tick(now: number): void {
     glowEnabled: caps.glowEnabled,
     starCount: caps.starCount,
     selectedBodyId,
-    boundaryMode: settings.boundaryMode,
+    boundaryMode: currentBoundary(),
     halfW,
     halfH,
     shakeX,
@@ -829,6 +1364,7 @@ function tick(now: number): void {
   hudTick++;
   if (hudTick % 6 === 0) {
     const stab = analyzeOrbitStability(bodies, recentOrbitEvents);
+    lastStability = stab.label;
     if (bodies.length >= 3 && stab.label === 'Stable' && !orbitPaused) {
       progress.stableTimer += 0.1;
       if (progress.stableTimer >= 10) progress.completeChallenge('stable-trio');

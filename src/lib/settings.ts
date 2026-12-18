@@ -12,6 +12,7 @@ export interface AppSettings {
   boundaryMode: BoundaryMode;
   hawkingEvaporation: boolean;
   showTutorialDone: boolean;
+  scoreMode: 'round' | 'endless';
 }
 
 const SETTINGS_KEY = 'orbit_chaos_settings_v2';
@@ -25,6 +26,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   boundaryMode: 'bounce',
   hawkingEvaporation: false,
   showTutorialDone: false,
+  scoreMode: 'round',
 };
 
 export function loadSettings(): AppSettings {

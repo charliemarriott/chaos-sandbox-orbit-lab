@@ -40,6 +40,7 @@ export function createTypedBody(params: {
   color?: string;
   name?: string;
   z?: number;
+  player?: boolean;
 }): Body {
   const type = params.bodyType ?? 'planet';
   const spec = BODY_CATALOG[type];
@@ -67,17 +68,30 @@ export function createTypedBody(params: {
   body.vz = 0;
   body.frozen = false;
   body.name = params.name ?? `${spec.label} #${body.id}`;
+  if (params.player) body.player = true;
   return body;
+}
+
+export interface OrbitEvent {
+  kind: 'merge' | 'shatter' | 'blackhole' | 'explode' | 'bounce';
+  x: number;
+  y: number;
+  text: string;
+  /** Impact energy released: 0.5 * reducedMass * relativeSpeed^2 (sim units). */
+  energy?: number;
+  /** Mass involved (victim mass for black-hole feeds). */
+  mass?: number;
+  /** Type of the body that was destroyed / swallowed, if any. */
+  victimType?: BodyType;
+  /** Type of the other body in the collision, if any. */
+  otherType?: BodyType;
+  /** True if the player caused / touched at least one of the bodies involved. */
+  player?: boolean;
 }
 
 export interface OrbitStepResult {
   bodies: Body[];
-  events: Array<{
-    kind: 'merge' | 'shatter' | 'blackhole' | 'explode';
-    x: number;
-    y: number;
-    text: string;
-  }>;
+  events: OrbitEvent[];
   shake: number;
 }
 
@@ -274,7 +288,7 @@ export function stepOrbitSimulation(params: {
   } = params;
 
   let current = params.bodies;
-  const events: OrbitStepResult['events'] = [];
+  const events: OrbitEvent[] = [];
   let shake = 0;
 
   // Update transient zones & particles
@@ -313,6 +327,7 @@ export function stepOrbitSimulation(params: {
         vx: Math.cos(angle) * speed,
         vy: Math.sin(angle) * speed,
         bodyType: Math.random() < 0.5 ? 'comet' : 'asteroid',
+        player: true,
       })
     );
   }
@@ -366,12 +381,21 @@ export function stepOrbitSimulation(params: {
         const minDist = acc.radius + other.radius;
 
         if (dx * dx + dy * dy < minDist * minDist) {
+          // "Touched by the player" spreads through collisions (chain reactions keep their credit).
+          const touched = Boolean(acc.player || other.player);
+          if (touched) {
+            acc.player = true;
+            other.player = true;
+          }
           const isAccBH = acc.bodyType === 'black_hole';
           const isOtherBH = other.bodyType === 'black_hole';
 
           if (isAccBH || isOtherBH) {
             const bh = isAccBH ? acc : other;
             const victim = isAccBH ? other : acc;
+            const bhRelSpeed = Math.hypot(victim.vx - bh.vx, victim.vy - bh.vy);
+            const bhReduced = (bh.mass * victim.mass) / (bh.mass + victim.mass);
+            const bhEnergy = 0.5 * bhReduced * bhRelSpeed * bhRelSpeed;
             const totalMass = bh.mass + victim.mass;
             if (!bh.frozen) {
               bh.vx = (bh.mass * bh.vx + victim.mass * victim.vx) / totalMass;
@@ -387,6 +411,11 @@ export function stepOrbitSimulation(params: {
               x: bh.x,
               y: bh.y,
               text: `${bh.name ?? 'Black Hole'} consumed ${victim.name ?? 'matter'}`,
+              energy: bhEnergy,
+              mass: victim.mass,
+              victimType: victim.bodyType,
+              otherType: 'black_hole',
+              player: touched,
             });
             shake = Math.max(shake, 4);
             continue;
@@ -399,6 +428,9 @@ export function stepOrbitSimulation(params: {
 
           if (relSpeed > 235 && massRatio < 18 && current.length + spawned.length < maxBodies - 6) {
             // High-energy shatter / explosion!
+            const shatterEnergy = 0.5 * (acc.mass * other.mass / (acc.mass + other.mass)) * relSpeed * relSpeed;
+            const shatterTypeA = acc.bodyType;
+            const shatterTypeB = other.bodyType;
             removed.add(j);
             const cx = (acc.mass * acc.x + other.mass * other.x) / (acc.mass + other.mass);
             const cy = (acc.mass * acc.y + other.mass * other.y) / (acc.mass + other.mass);
@@ -425,6 +457,7 @@ export function stepOrbitSimulation(params: {
                   vy: cvy + Math.sin(ang) * eject,
                   mass: fragMass,
                   bodyType: 'asteroid',
+                  player: touched,
                 })
               );
             }
@@ -435,6 +468,11 @@ export function stepOrbitSimulation(params: {
               x: cx,
               y: cy,
               text: `High-speed impact shattered into ${fragCount} fragments!`,
+              energy: shatterEnergy,
+              mass: totalM,
+              victimType: shatterTypeB,
+              otherType: shatterTypeA,
+              player: touched,
             });
             shake = Math.max(shake, 8);
           } else if (relSpeed > 155 && relSpeed <= 235 && Math.min(acc.mass, other.mass) < 25) {
@@ -464,14 +502,29 @@ export function stepOrbitSimulation(params: {
                 other.vy += (impulse / other.mass) * ny;
               }
               spawnParticles(particles, (acc.x + other.x) * 0.5, (acc.y + other.y) * 0.5, 8, '#fde047', 120, maxParticles);
+              events.push({
+                kind: 'bounce',
+                x: (acc.x + other.x) * 0.5,
+                y: (acc.y + other.y) * 0.5,
+                text: 'Bodies bounced off each other',
+                energy: 0.5 * (acc.mass * other.mass / (acc.mass + other.mass)) * vn * vn,
+                mass: acc.mass + other.mass,
+                victimType: other.bodyType,
+                otherType: acc.bodyType,
+                player: touched,
+              });
             }
           } else {
             // Standard momentum-conserving merge
+            const mergeEnergy = 0.5 * (acc.mass * other.mass / (acc.mass + other.mass)) * relSpeed * relSpeed;
+            const mergeTypeA = acc.bodyType;
+            const mergeTypeB = other.bodyType;
             const dominant = acc.mass >= other.mass ? acc : other;
             const merged = mergeTwoBodies(acc, other);
             merged.bodyType = dominant.bodyType ?? 'planet';
             merged.name = dominant.name;
             merged.frozen = dominant.frozen;
+            merged.player = touched || undefined;
             merged.temperature = Math.min(
               18000,
               Math.max(acc.temperature ?? 290, other.temperature ?? 290) + 450
@@ -489,6 +542,11 @@ export function stepOrbitSimulation(params: {
               x: merged.x,
               y: merged.y,
               text: `Bodies merged (${merged.mass.toFixed(0)} M)`,
+              energy: mergeEnergy,
+              mass: merged.mass,
+              victimType: mergeTypeB,
+              otherType: mergeTypeA,
+              player: touched,
             });
             shake = Math.max(shake, 3);
           }
@@ -513,6 +571,10 @@ export function stepOrbitSimulation(params: {
           x: b.x,
           y: b.y,
           text: `${b.name ?? 'Black Hole'} evaporated in a flash!`,
+          energy: 0,
+          mass: b.mass,
+          victimType: 'black_hole',
+          player: Boolean(b.player),
         });
         current.splice(i, 1);
         continue;
@@ -543,7 +605,7 @@ export function triggerSupernova(
   particles: SimParticle[],
   maxBodies: number,
   maxParticles: number
-): { bodies: Body[]; message: string; shake: number } {
+): { bodies: Body[]; message: string; shake: number; x?: number; y?: number; mass?: number; wasStar?: boolean } {
   const stars = bodies.filter((b) => b.bodyType === 'star' || b.mass >= 400);
   const target = stars.length > 0
     ? stars.reduce((a, b) => (a.mass >= b.mass ? a : b))
@@ -606,6 +668,10 @@ export function triggerSupernova(
     bodies: remaining,
     message: `SUPERNOVA! ${target.name ?? 'Star'} exploded into a pulsar & ${debrisCount} shards!`,
     shake: 18,
+    x: target.x,
+    y: target.y,
+    mass: target.mass,
+    wasStar: target.bodyType === 'star',
   };
 }
 

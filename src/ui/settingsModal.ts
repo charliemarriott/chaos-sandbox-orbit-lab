@@ -78,6 +78,9 @@ export class SettingsHelpModal {
               <div class="rounded-lg bg-white/5 p-2"><kbd class="font-mono text-cyan-300">T</kbd> Time-Lapse Mode</div>
               <div class="rounded-lg bg-white/5 p-2"><kbd class="font-mono text-cyan-300">Z / Y</kbd> Undo / Redo</div>
               <div class="rounded-lg bg-white/5 p-2"><kbd class="font-mono text-cyan-300">Scroll</kbd> Zoom Orbit Lab</div>
+              <div class="rounded-lg bg-white/5 p-2"><kbd class="font-mono text-cyan-300">Enter</kbd> Start / Restart score run</div>
+              <div class="rounded-lg bg-white/5 p-2"><kbd class="font-mono text-cyan-300">E</kbd> End run, show score</div>
+              <div class="rounded-lg bg-white/5 p-2"><kbd class="font-mono text-cyan-300">L</kbd> Leaderboard</div>
             </div>
             <p class="text-[11px] text-slate-400">Psst... try typing the Konami code (↑↑↓↓←→←→BA) or saving a build named <b>"42"</b> for an Easter egg!</p>
             <button type="button" data-open-tut class="min-h-[40px] w-full rounded-xl border border-white/15 bg-white/10 text-xs font-medium text-white">Replay Quick Tutorial</button>
