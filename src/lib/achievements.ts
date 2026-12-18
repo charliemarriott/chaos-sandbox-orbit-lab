@@ -22,6 +22,13 @@ const INITIAL_ACHIEVEMENTS: Omit<Achievement, 'unlocked'>[] = [
   { id: 'supernova', title: 'Star Killer', description: 'Trigger a Supernova explosion', icon: '💥' },
   { id: 'chaos-button', title: 'Agent of Chaos', description: 'Press the big red Cause Chaos button', icon: '🔴' },
   { id: 'easter-egg', title: 'Hidden Frequency', description: 'Discover a secret Easter egg', icon: '🥚' },
+  { id: 'first-score', title: 'Scoreboard Debut', description: 'Reach 1,000 Chaos Score in a ranked run', icon: '🏁' },
+  { id: 'combo-max', title: 'Combo Maniac', description: 'Reach the x6 combo multiplier', icon: '🔥' },
+  { id: 'big-bang', title: 'Big Bang', description: 'Cause a single impact of 10 megatons or more', icon: '☄️' },
+  { id: 'chain-10', title: 'Chain Reaction', description: 'Set off a collision chain of 10 or more', icon: '⛓️' },
+  { id: 'rank-gold', title: 'Gold Rank', description: 'Finish a ranked run at Gold or above', icon: '🥇' },
+  { id: 'rank-cosmic', title: 'Cosmic Rank', description: 'Finish a ranked run at Cosmic rank', icon: '🌌' },
+  { id: 'daily-done', title: 'Daily Destroyer', description: 'Finish a daily challenge run', icon: '📅' },
 ];
 
 export class ProgressTracker {

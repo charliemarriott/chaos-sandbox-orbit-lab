@@ -2,11 +2,11 @@ import { BASE_G } from './nbody';
 import { createTypedBody } from './orbitLab';
 import type { Body, PendulumState, PresetDefinition } from './types';
 
-function circularOrbitSpeed(centralMass: number, distance: number, gravity = 1): number {
+export function circularOrbitSpeed(centralMass: number, distance: number, gravity = 1): number {
   return Math.sqrt((BASE_G * gravity * centralMass) / distance);
 }
 
-function zeroSystemMomentum(bodies: Body[]): Body[] {
+export function zeroSystemMomentum(bodies: Body[]): Body[] {
   let totalM = 0;
   let px = 0;
   let py = 0;

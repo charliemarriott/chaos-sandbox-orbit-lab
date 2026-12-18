@@ -13,7 +13,9 @@ export type SoundEvent =
   | 'boing'
   | 'wood'
   | 'chaos'
-  | 'nuke';
+  | 'nuke'
+  | 'combo'
+  | 'fanfare';
 
 export class SoundEngine {
   private ctx: AudioContext | null = null;
@@ -145,6 +147,15 @@ export class SoundEngine {
       case 'nuke':
         this.tone(90, 24, 0.9, 'sawtooth', 0.45, t);
         this.noiseBurst(0.95, 380, 'lowpass', 0.48, t);
+        break;
+      case 'combo':
+        this.tone(520, 1040, 0.12, 'triangle', 0.14, t);
+        break;
+      case 'fanfare':
+        this.tone(392, 392, 0.14, 'triangle', 0.2, t);
+        this.tone(523, 523, 0.14, 'triangle', 0.2, t + 0.13);
+        this.tone(659, 659, 0.14, 'triangle', 0.2, t + 0.26);
+        this.tone(784, 1046, 0.5, 'triangle', 0.24, t + 0.39);
         break;
       case 'sand':
         this.noiseBurst(0.04, 1800, 'bandpass', 0.06, t);

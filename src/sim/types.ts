@@ -38,6 +38,8 @@ export interface Body {
   temperature?: number;
   frozen?: boolean;
   name?: string;
+  /** True once the player has touched this body (spawned, grabbed, disaster, or hit by a touched body). */
+  player?: boolean;
   trail: TrailPoint[];
 }
 
@@ -99,9 +101,20 @@ export type SerializedPendulum = Pick<
   'theta1' | 'omega1' | 'theta2' | 'omega2' | 'l1' | 'l2' | 'm1' | 'm2'
 >;
 
+export interface ChallengeInfo {
+  score: number;
+  rank: string;
+  mode: 'round' | 'endless' | 'daily';
+  presetName: string;
+  by?: string;
+  date: string;
+}
+
 export interface SandboxSnapshot {
   version: 1;
   title?: string;
+  /** Present when the snapshot is a "beat my score" challenge link. */
+  challenge?: ChallengeInfo;
   mode: SimMode;
   config: SimConfig;
   bodies?: SerializedBody[];
